@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const devEnv = require('./dev-env').devEnvFrom(process.env);
 
 const MARK = 'st-notify.ps1';
 const TAG = '# belor';                           // trailing comment on every TOML line we add
@@ -25,8 +26,8 @@ const CLAUDE_HOOKS = [
 // built-in TUI notification, which rings the terminal bell (the app listens for it).
 const CODEX_TUI = [['notifications', '["approval-requested"]'], ['notification_method', '"bel"'], ['notification_condition', '"always"']];
 
-const claudeFile = () => path.join(process.env.ST_CLAUDE_DIR || path.join(os.homedir(), '.claude'), 'settings.json');
-const codexFile = () => path.join(process.env.ST_CODEX_DIR || path.join(os.homedir(), '.codex'), 'config.toml');
+const claudeFile = () => path.join(devEnv('ST_CLAUDE_DIR') || path.join(os.homedir(), '.claude'), 'settings.json');
+const codexFile = () => path.join(devEnv('ST_CODEX_DIR') || path.join(os.homedir(), '.codex'), 'config.toml');
 const fwd = (p) => String(p).replace(/\\/g, '/');
 const isOurs = (h) => h && typeof h.command === 'string' && h.command.includes(MARK);
 

@@ -28,6 +28,7 @@
       cursor: { style: 'block', blink: true },
       defaultShell: info.shells[0].id,
       collapsed: false,
+      tabsPosition: 'side',    // 'side' = tabs in the sidebar, 'top' = a tab strip across the top like other terminals
       layout: 'full',
       bellSound: false,        // ping when a program rings the terminal bell (Codex questions)
       agentIdleDone: true,     // mark a Claude Code / Codex run done when it goes quiet, if no hook reported it
@@ -88,7 +89,17 @@
   const settings = loadSettings();
   if (info.popoutId) settings.layout = 'full';
   if (!info.shells.some((s) => s.id === settings.defaultShell)) settings.defaultShell = info.shells[0].id;
-  const saveSettings = () => { if (info.popoutId) return; try { localStorage.setItem('st-settings', JSON.stringify(settings)); } catch { /* ignore */ } };
+  const saveSettings = () => {
+    if (info.popoutId) return;
+    try {
+      let out = settings;
+      if (info.extraWindow) {   // the main window owns the saved tab list
+        const stored = JSON.parse(localStorage.getItem('st-settings') || '{}');
+        out = { ...settings, startup: { ...settings.startup, session: stored.startup?.session || [], active: stored.startup?.active || 0 } };
+      }
+      localStorage.setItem('st-settings', JSON.stringify(out));
+    } catch { /* ignore */ }
+  };
 
   // =================================================================== appearance engine
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -240,6 +251,7 @@
   // =================================================================== tabs
   const tabs = new Map();      // pty id -> tab
   let activeId = null;
+  let tabHistory = [];   // tab ids in the order they were last activated, so closing a tab returns to the previous one
   let visibleIds = [];
   const layoutSwitch = $('layout-switch');
   const gridTabs = $('grid-tabs'), chooseTabs = $('choose-tabs');
@@ -508,9 +520,11 @@
     clearTimeout(sessionTimer);
     const write = () => {
       const list = orderedIds().map((id) => tabs.get(id)).filter((t) => t && !t.admin && !t.autoSessionKey);
-      settings.startup.session = list.map((t) => ({ shellId: t.shell.id, cwd: isRemoteish(t) ? '' : t.cwd || '', userTitle: t.userTitle || '' }));
-      settings.startup.active = Math.max(0, list.findIndex((t) => t.id === activeId));
-      saveSettings();
+      if (!info.extraWindow) {
+        settings.startup.session = list.map((t) => ({ shellId: t.shell.id, cwd: isRemoteish(t) ? '' : t.cwd || '', userTitle: t.userTitle || '' }));
+        settings.startup.active = Math.max(0, list.findIndex((t) => t.id === activeId));
+        saveSettings();
+      }
       window.term.remember?.(orderedIds().map((id, order) => {
         const t = tabs.get(id);
         return { id, order, gridOrder: visibleIds.indexOf(id), active: id === activeId, cwd: t.cwd || '', userTitle: t.userTitle || '', agent: t.agent || '', state: t.state };
@@ -635,12 +649,14 @@
       if (e.type !== 'keydown') return true;
       const k = e.key.toLowerCase();
       // App shortcuts are handled once, at the document level.
-      if (e.ctrlKey && e.shiftKey && ['t', 'w', 'b', 'a', 'f', 'k'].includes(k)) return false;
+      if (e.ctrlKey && e.shiftKey && ['t', 'w', 'b', 'a', 'f', 'k', 'n'].includes(k)) return false;
       if (e.ctrlKey && e.shiftKey && k === 'enter') return false;
       if (e.ctrlKey && (k === 'tab' || k === ',' || k === '=' || k === '+' || k === '-' || k === '0')) return false;
       if (e.key === 'F11') return false;
-      if (e.ctrlKey && k === 'c' && (e.shiftKey || term.hasSelection())) { copySelection(term); return false; }
-      if (e.ctrlKey && k === 'v') { pasteInto(term); return false; }
+      // This handler sees keydown, keypress and keyup: act on keydown only, and stop the browser's own paste event,
+      // otherwise one Ctrl+V pastes twice.
+      if (e.ctrlKey && k === 'c' && (e.shiftKey || term.hasSelection())) { if (e.type === 'keydown') { e.preventDefault(); copySelection(term); } return false; }
+      if (e.ctrlKey && k === 'v') { if (e.type === 'keydown') { e.preventDefault(); pasteInto(term); } return false; }
       return true;
     });
 
@@ -695,28 +711,36 @@
       e.dataTransfer.effectAllowed = 'move'; tabEl.classList.add('dragging');
     };
     tabEl.addEventListener('dragstart', startDrag);
-    tabEl.addEventListener('dragend', () => { tabEl.classList.remove('dragging'); clearDropMarks(); });
+    const endDrag = (e) => {
+      tabEl.classList.remove('dragging'); clearDropMarks();
+      // Nothing accepted the drop: the app checks where the pointer is (Windows reports 0,0 here when it is outside the
+      // window) and either opens the tab in a new window there or adds it to the Belor window it was dropped on.
+      if (e.dataTransfer.dropEffect === 'none' && tabs.has(id) && window.term.tabDragEnd) window.term.tabDragEnd(id).catch((error) => toast(cleanErr(error)));
+    };
+    tabEl.addEventListener('dragend', endDrag);
     tabEl.addEventListener('dragover', (e) => {
       if (!e.dataTransfer.types.includes('application/x-belor-tab')) return;
       e.preventDefault();
       const r = tabEl.getBoundingClientRect();
       clearDropMarks();
-      tabEl.classList.add(e.clientY < r.top + r.height / 2 ? 'drop-before' : 'drop-after');
+      const before = settings.tabsPosition === 'top' ? e.clientX < r.left + r.width / 2 : e.clientY < r.top + r.height / 2;
+      tabEl.classList.add(before ? 'drop-before' : 'drop-after');
     });
     tabEl.addEventListener('drop', (e) => {
       if (!e.dataTransfer.types.includes('application/x-belor-tab')) return;
       e.preventDefault();
-      const dragged = tabs.get(+e.dataTransfer.getData('application/x-belor-tab'));
+      const draggedId = +e.dataTransfer.getData('application/x-belor-tab');
       const before = tabEl.classList.contains('drop-before');
       clearDropMarks();
-      if (!dragged || dragged.id === id) return;
-      moveTab(dragged.id, id, !before);
+      if (!tabs.has(draggedId)) { adoptTab(draggedId, id, !before); return; }
+      if (draggedId === id) return;
+      moveTab(draggedId, id, !before);
     });
     const header = tab.el.querySelector('.pane-header');
     header.draggable = true;
     header.title = 'Drag to move this terminal. You can also reorder tabs in the sidebar.';
     header.addEventListener('dragstart', startDrag);
-    header.addEventListener('dragend', () => { tabEl.classList.remove('dragging'); clearDropMarks(); });
+    header.addEventListener('dragend', endDrag);
     tab.el.addEventListener('dragover', e => {
       if (!e.dataTransfer.types.includes('application/x-belor-tab')) return;
       e.preventDefault(); e.dataTransfer.dropEffect = 'move';
@@ -728,7 +752,8 @@
       e.preventDefault();
       const dragged = +e.dataTransfer.getData('application/x-belor-tab');
       clearDropMarks();
-      if (!tabs.has(dragged) || dragged === id) return;
+      if (!tabs.has(dragged)) { adoptTab(dragged, id); return; }
+      if (dragged === id) return;
       if (!visibleIds.includes(dragged)) visibleIds = visibleIds.map(value => value === id ? dragged : value);
       moveTab(dragged, id);
     });
@@ -863,6 +888,7 @@
       visibleIds.push(id);
     }
     activeId = id;
+    tabHistory = tabHistory.filter(i => i !== id); tabHistory.push(id);   // most recently used last
     for (const t of tabs.values()) {
       const on = t.id === id;
       t.el.classList.toggle('active', on);
@@ -907,7 +933,12 @@
       else { activeId = null; $('crumb-title').textContent = 'Terminal'; $('crumb-sub').textContent = ''; renderLayout(); }
       return;
     }
-    if (activeId === id) { const rest = visibleIds.filter(i => tabs.has(i)); activate(rest[0] ?? orderedIds()[Math.min(idx, tabs.size - 1)]); }
+    tabHistory = tabHistory.filter(i => i !== id && tabs.has(i));
+    if (activeId === id) {
+      const prev = tabHistory[tabHistory.length - 1];
+      const rest = visibleIds.filter(i => tabs.has(i));
+      activate(prev ?? rest[0] ?? orderedIds()[Math.min(idx, tabs.size - 1)]);
+    }
     else renderLayout();
     persistSession();
   }
@@ -942,18 +973,49 @@
     tab.term.write('\r\n\x1b[90m[Session ended. Previous output restored. This session could not be resumed automatically.]\x1b[0m\r\n');
   });
   window.term.onError?.(toast);
-  async function popoutTab(id) {
+  async function moveToNewWindow(id, at) {
     if (!tabs.has(id) || !window.term.popout) return;
-    try { await window.term.popout(id); removeTab(id, true); }
+    try { await window.term.popout(id, at); }      // this window drops the tab when the app says it has moved
     catch (error) { toast(cleanErr(error)); }
   }
+  const popoutTab = (id) => moveToNewWindow(id);
+  let windowCount = 1;
+  async function gatherTabs() {
+    try { const n = await window.term.gatherTabs(); toast(n ? `Brought ${n} tab${n === 1 ? '' : 's'} into this window.` : 'All tabs are already in this window.'); }
+    catch (error) { toast(cleanErr(error)); }
+  }
+  $('gather-tabs').addEventListener('click', gatherTabs);
+  window.term.onWindowCount?.((n) => { windowCount = n; $('gather-tabs').hidden = n < 2; });
+  $('gather-tabs').innerHTML = ICONS.gather;
+  // A tab dragged here from another Belor window.
+  async function adoptTab(id, nearId, after = false) {
+    if (!Number.isInteger(id) || !window.term.adopt) return;
+    try {
+      const record = await window.term.adopt(id);
+      if (!record) return;
+      await openTab(record.shellId, record);
+      if (nearId !== undefined && tabs.has(nearId)) moveTab(id, nearId, after);
+    } catch (error) { toast(cleanErr(error)); }
+  }
+  // The tab moved to another window: drop it here. An extra window with no tabs left closes, like Chrome.
+  window.term.onReleased?.((id) => removeTab(id, !info.extraWindow));
+  tabsEl.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('application/x-belor-tab')) e.preventDefault(); });
+  tabsEl.addEventListener('drop', (e) => {
+    if (e.defaultPrevented || !e.dataTransfer.types.includes('application/x-belor-tab')) return;
+    e.preventDefault();
+    const id = +e.dataTransfer.getData('application/x-belor-tab');
+    clearDropMarks();
+    if (!tabs.has(id)) adoptTab(id);
+  });
   window.term.onReturned?.(async record => {
     if (tabs.has(record.id)) { activate(record.id); return; }
     await openTab(record.shellId, record);
   });
   $('popout-tab').addEventListener('click', () => {
-    if (info.popoutId) window.term.returnToMain(); else popoutTab(activeId);
+    if (info.popoutId) window.term.returnToMain(activeId); else popoutTab(activeId);
   });
+  $('popout-tab').title = 'Move this tab to a new window';
+  $('popout-tab').setAttribute('aria-label', 'Move this tab to a new window');
   if (info.popoutId) {
     $('popout-tab').title = 'Return terminal to the main window';
     $('popout-tab').setAttribute('aria-label', 'Return terminal to the main window');
@@ -974,6 +1036,13 @@
       b.innerHTML = `<span class="ticon mini k-${s.kind}">${KIND_LABEL[s.kind] || 'SH'}</span><span>${s.label}</span>${s.id === settings.defaultShell ? `<span class="check">${ICONS.check}</span>` : ''}`;
       b.addEventListener('click', () => { closePopups(); openTab(s.id); });
       newMenu.appendChild(b);
+    }
+    if (window.term.newWindow) {
+      const w = document.createElement('button');
+      w.setAttribute('role', 'menuitem');
+      w.innerHTML = `<span class="ticon mini" style="background:var(--active);color:var(--text)">${ICONS.popout || '+'}</span><span>New window</span><span class="check" style="color:var(--dim);font-size:11px">Ctrl+Shift+N</span>`;
+      w.addEventListener('click', () => { closePopups(); window.term.newWindow(); });
+      newMenu.appendChild(w);
     }
     if (info.resumeTools?.length) {
       newMenu.appendChild(document.createElement('hr'));
@@ -1022,7 +1091,9 @@
     };
     item('Rename', () => startRename(tab));
     if (!info.popoutId) item('Duplicate', () => openTab(tab.shell.id, { cwd: isRemoteish(tab) ? undefined : tab.cwd, admin: tab.admin }));
-    if (!info.popoutId) item('Open in separate window', () => popoutTab(tab.id));
+    item('Move to new window', () => moveToNewWindow(tab.id));
+    if (windowCount > 1) item('Bring all tabs here', gatherTabs);
+    if (info.extraWindow) item('Move to main window', () => window.term.returnToMain(tab.id));
     ctx.appendChild(document.createElement('hr'));
     item('Close tab', () => closeTab(tab.id), true);
     item('Close other tabs', () => orderedIds().filter((i) => i !== tab.id).forEach(closeTab), true);
@@ -1044,14 +1115,22 @@
   });
 
   // =================================================================== sidebar buttons
+  const sideBottom = document.querySelector('.side-bottom');
+  function applyTabsPosition() {
+    const top = settings.tabsPosition === 'top';
+    document.body.classList.toggle('tabs-top', top);
+    if (top) $('topbar').appendChild(sideBottom); else $('sidebar').appendChild(sideBottom);
+    tabsEl.setAttribute('aria-orientation', top ? 'horizontal' : 'vertical');
+    applyCollapsed();
+  }
   function applyCollapsed() {
-    document.body.classList.toggle('collapsed', settings.collapsed);
+    document.body.classList.toggle('collapsed', settings.collapsed && settings.tabsPosition !== 'top');
     $('collapse-btn').title = settings.collapsed ? 'Expand sidebar (Ctrl+Shift+B)' : 'Collapse sidebar (Ctrl+Shift+B)';
     $('collapse-btn').setAttribute('aria-label', settings.collapsed ? 'Expand sidebar' : 'Collapse sidebar');
     $('collapse-btn').setAttribute('aria-expanded', String(!settings.collapsed));
     setTimeout(fitSoon, 220);
   }
-  function toggleSidebar() { settings.collapsed = !settings.collapsed; saveSettings(); applyCollapsed(); }
+  function toggleSidebar() { if (settings.tabsPosition === 'top') return; settings.collapsed = !settings.collapsed; saveSettings(); applyCollapsed(); }
   $('collapse-btn').addEventListener('click', toggleSidebar);
 
   const soundBtn = $('sound-btn');
@@ -1124,9 +1203,12 @@
   const painters = [];
 
   // ================================================================ THEME panel
+  // Saved themes come back from storage, so only plain colour values are put into the markup.
+  const safeColor = (c) => (typeof c === 'string' && /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\))$/i.test(c.trim()) ? c.trim() : '#000000');
   function swatchHtml(th) {
-    const dots = [1, 2, 3, 4, 5, 6].map((i) => `<u style="background:${th.ansi[i]}"></u>`).join('');
-    return `<span class="swatch" style="background:${th.bg};color:${th.fg}"><b>Aa</b><i>${dots}</i></span>`;
+    const ansi = Array.isArray(th.ansi) ? th.ansi : [];
+    const dots = [1, 2, 3, 4, 5, 6].map((i) => `<u style="background:${safeColor(ansi[i])}"></u>`).join('');
+    return `<span class="swatch" style="background:${safeColor(th.bg)};color:${safeColor(th.fg)}"><b>Aa</b><i>${dots}</i></span>`;
   }
   function themeCard(id, name, th, onPick, onDelete) {
     const card = document.createElement('div');
@@ -1451,6 +1533,7 @@
   }
   for (const s of info.shells) { const o = document.createElement('option'); o.value = s.id; o.textContent = s.label; $('set-shell').appendChild(o); }
   const paintShell = bindSelect('set-shell', () => settings.defaultShell, (v) => { settings.defaultShell = v; saveSettings(); });
+  const paintTabPos = bindSelect('set-tabpos', () => settings.tabsPosition, (v) => { settings.tabsPosition = v === 'top' ? 'top' : 'side'; saveSettings(); applyTabsPosition(); });
 
   // ---- Terminal panel
   const T = settings.term;
@@ -1498,7 +1581,7 @@
   $('about').textContent = `Belor ${info.version}${info.isAdmin ? ' · running as administrator' : ''}`;
 
   function syncAll() {
-    syncThemeUI(); syncBackgroundUI(); syncFontUI(); paintSoundOn(); paintVol(); paintShell(); paintBell(); paintIdle(); paintNotify.forEach((p) => p()); refreshAgent();
+    syncThemeUI(); syncBackgroundUI(); syncFontUI(); paintSoundOn(); paintVol(); paintShell(); paintTabPos(); paintBell(); paintIdle(); paintNotify.forEach((p) => p()); refreshAgent();
     paintTerm.forEach((p) => p()); paintGeneral.forEach((p) => p());
   }
 
@@ -1519,6 +1602,7 @@
     else if (k === '-') { e.preventDefault(); zoom(-1); }
     else if (k === '0') { e.preventDefault(); zoom(0); }
     else if (e.shiftKey && k === 't') { e.preventDefault(); openTab(settings.defaultShell); }
+    else if (e.shiftKey && k === 'n') { e.preventDefault(); window.term.newWindow?.(); }
     else if (e.shiftKey && k === 'a') { e.preventDefault(); if (!info.isAdmin) openTab(adminShellId(), { admin: true }); }
     else if (e.shiftKey && k === 'w') { e.preventDefault(); closeTab(activeId); }
     else if (e.shiftKey && k === 'b') { e.preventDefault(); toggleSidebar(); }
@@ -1530,7 +1614,20 @@
   fillIcons();
   buildPresetCards(); buildSavedCards(); buildColorRows(); buildTabColorRows(); buildGradientPresets();
   paintSound();
-  applyCollapsed();
+  applyTabsPosition();
+  // Settings changed in another Belor window: pick them up here too (each window keeps its own tab list).
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'st-settings' || !e.newValue) return;
+    let next; try { next = JSON.parse(e.newValue); } catch { return; }
+    const keepStartup = { session: settings.startup.session, active: settings.startup.active };
+    const layout = settings.layout;
+    // merge in place: settings panels hold references to the nested objects (settings.term, settings.window, ...)
+    const merge = (into, from) => { for (const [k, v] of Object.entries(from)) { if (isObj(v) && isObj(into[k])) merge(into[k], v); else into[k] = v; } };
+    merge(settings, next);
+    Object.assign(settings.startup, keepStartup);
+    settings.layout = layout;
+    applyAppearance(); applyTabsPosition(); pushPrefs();
+  });
   await Promise.all(settings.font.custom.map(loadCustomFont));
   pushPrefs();
   applyAppearance();
@@ -1539,6 +1636,11 @@
   // Reconnect to the original processes; this does not launch replacement shells.
   const hosted = window.term.sessions ? await window.term.sessions() : [];
   if (info.popoutId && !hosted.length) { window.close(); return; }
+  if (info.extraWindow) {   // a new window: its own tabs only, no saved-session restore
+    hosted.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
+    for (const tab of hosted) await openTab(tab.shellId, { ...tab, activate: false });
+    if (hosted.length) activate(hosted[0].id); else await openTab(settings.defaultShell, { cwd: startDir() });
+  } else {
   hosted.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
   for (const tab of hosted) await openTab(tab.shellId, { ...tab, activate: false });
   visibleIds = hosted.filter(tab => tab.gridOrder >= 0).sort((a, b) => a.gridOrder - b.gridOrder).map(tab => tab.id).slice(0, 6);
@@ -1548,6 +1650,7 @@
     for (const t of saved) await openTab(info.shells.some((s) => s.id === t.shellId) ? t.shellId : settings.defaultShell, { cwd: t.cwd || undefined, userTitle: t.userTitle || '' });
     const ids = orderedIds();
     if (ids.length) activate(ids[Math.min(want, ids.length - 1)]);
+  }
   }
   if (!tabs.size) await openTab(settings.defaultShell);
   await setLayout(settings.layout);
@@ -1596,7 +1699,7 @@
   }
   let syncingSessions = false, lastSessionError = '', initialSessionScan = true;
   async function syncRunningSessions() {
-    if (info.popoutId) return;
+    if (info.popoutId || info.extraWindow) return;
     if (location.search.includes('selftest')) return; // Isolated UI tests must not resume the user's external work.
     if (syncingSessions) return;
     syncingSessions = true;

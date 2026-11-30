@@ -1,7 +1,7 @@
 {
   "name": "belor",
   "productName": "Belor",
-  "version": "0.7.10",
+  "version": "0.8.1",
   "description": "A Windows terminal for your shells and AI coding assistants: color-coded tabs, Claude Code and Codex awareness, popups and sounds, admin tabs in the same window",
   "author": "Sudheer Kumar Gandiboyana",
   "license": "MIT",
@@ -29,6 +29,14 @@
     "productName": "Belor",
     "copyright": "Copyright Â© 2026 Sudheer Kumar Gandiboyana",
     "npmRebuild": false,
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "enableCookieEncryption": true
+    },
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -64,7 +72,8 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Belor",
-      "deleteAppDataOnUninstall": false
+      "deleteAppDataOnUninstall": false,
+      "include": "build/installer.nsh"
     }
   },
   "homepage": "https://github.com/sudheer-050/belor#readme",

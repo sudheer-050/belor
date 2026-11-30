@@ -1,14 +1,29 @@
-const { app, BrowserWindow, ipcMain, dialog, Notification, Tray, Menu, nativeImage, shell: electronShell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Notification, Tray, Menu, nativeImage, screen, shell: electronShell } = require('electron');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
+const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
+const devEnv = require('./dev-env').devEnvFrom(process.env);
 
 if (process.argv.includes('--terminal-host')) { require('./terminal-host'); return; }
 
+// Run by the uninstaller (not on updates): take Belor's hooks back out of Claude Code and Codex.
+if (process.argv.includes('--remove-agent-hooks')) {
+  const agentSetup = require('./agent-setup');
+  const script = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Belor', 'bin', 'st-notify.ps1');
+  let failed = false;
+  for (const tool of ['claude', 'codex']) {
+    try { agentSetup.setup(tool, false, script); } catch (error) { failed = true; console.error(`[remove hooks] ${tool}: ${error.message}`); }
+  }
+  if (!failed) { try { fs.rmSync(path.dirname(script), { recursive: true, force: true }); } catch { /* best effort */ } }
+  app.exit(failed ? 1 : 0);
+  return;
+}
+
 app.setAppUserModelId('com.belor.app');
-if (process.env.ST_USERDATA) app.setPath('userData', process.env.ST_USERDATA); // isolated profile for tests
+if (devEnv('ST_USERDATA')) app.setPath('userData', devEnv('ST_USERDATA')); // isolated profile for tests
 
 // Elevated helper mode: no window, own throwaway profile folder so an elevated process never
 // writes files into the normal app's profile.
@@ -27,7 +42,7 @@ const agentSetup = require('./agent-setup');
 const resumeTools = require('./resume-tools');
 const activeSessions = require('./active-sessions');
 const { setupBackground } = require('./background');
-const NOTIFY_SCRIPT = path.join(process.env.ST_BIN_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Belor', 'bin'), 'st-notify.ps1');
+const NOTIFY_SCRIPT = path.join(devEnv('ST_BIN_DIR') || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Belor', 'bin'), 'st-notify.ps1');
 function installNotifyScript() { fs.mkdirSync(path.dirname(NOTIFY_SCRIPT), { recursive: true }); fs.copyFileSync(path.join(SHELL_DIR, 'st-notify.ps1'), NOTIFY_SCRIPT); }
 
 // ---- events from Claude Code / Codex running inside a tab ----------------------------------
@@ -46,11 +61,16 @@ let terminals;
 let win;
 let background;
 let isAdmin = false;
-const popouts = new Map();
+// Extra windows, like Chrome windows: each has its own tabs and its own connection to the terminal host.
+// key -> { window, client, tabs: Set<tab id> }. Tabs not owned by an extra window belong to the main window.
+const extraWins = new Map();
+let nextWinKey = 1;
 let quitting = false;
 app.on('before-quit', () => { quitting = true; });
-const connectionFor = sender => [...popouts.values()].find(p => p.window.webContents === sender)?.client || terminals;
-const popoutFor = sender => [...popouts.entries()].find(([, p]) => p.window.webContents === sender)?.[0];
+const extraKeyFor = sender => [...extraWins.entries()].find(([, w]) => w.window.webContents === sender)?.[0];
+const connectionFor = sender => extraWins.get(extraKeyFor(sender))?.client || terminals;
+const ownerOf = id => [...extraWins.entries()].find(([, w]) => w.tabs.has(id))?.[0];   // undefined = main window
+const contentsOf = key => (key === undefined ? win : extraWins.get(key)?.window)?.webContents;
 function forwardTerminalMessage(window, msg) {
   if (!window || window.isDestroyed()) return;
   if (msg.t === 'data') window.webContents.send('pty:data', msg.id, msg.data, !!msg.replay);
@@ -60,7 +80,7 @@ function forwardTerminalMessage(window, msg) {
 }
 
 // One-time: bring the saved settings across from when the app was called "Sound Terminal" (before the lock below creates the new folder).
-if (!process.env.ST_USERDATA) {
+if (!devEnv('ST_USERDATA')) {
   try {
     const dest = app.getPath('userData');
     if (!fs.existsSync(dest)) {
@@ -75,7 +95,9 @@ if (!process.env.ST_USERDATA) {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  // Starting Belor again opens another window, like Chrome. If the main window is hidden in the tray, show it instead.
   app.on('second-instance', () => {
+    if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()) { openExtraWindow([]).catch(error => console.error('[new window]', error.message)); return; }
     if (background) background.show();
     else if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
   });
@@ -103,8 +125,8 @@ function saveBounds() {
 function createWindow() {
   const saved = loadBounds();
   win = new BrowserWindow({
-    width: process.env.ST_WINDOW ? +process.env.ST_WINDOW.split('x')[0] : saved.width || 1200,
-    height: process.env.ST_WINDOW ? +process.env.ST_WINDOW.split('x')[1] : saved.height || 760,
+    width: devEnv('ST_WINDOW') ? +devEnv('ST_WINDOW').split('x')[0] : saved.width || 1200,
+    height: devEnv('ST_WINDOW') ? +devEnv('ST_WINDOW').split('x')[1] : saved.height || 760,
     x: saved.x, y: saved.y,
     minWidth: 720, minHeight: 420,
     backgroundColor: THEMES.dark.color,
@@ -134,18 +156,18 @@ function createWindow() {
 
   win.webContents.on('render-process-gone', (_e, d) => console.error('[renderer gone]', d.reason, d.exitCode));
   win.webContents.on('console-message', (_e, level, message, line, src) => {
-    if (level >= 2 || process.env.ST_DEBUG) console.error(`[renderer:${level}] ${message} (${src}:${line})`);
+    if (level >= 2 || devEnv('ST_DEBUG')) console.error(`[renderer:${level}] ${message} (${src}:${line})`);
   });
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'), process.env.ST_SELFTEST ? { query: { selftest: '1' } } : undefined);
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'), devEnv('ST_SELFTEST') ? { query: { selftest: '1' } } : undefined);
   // Never let the renderer navigate away or open new windows.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
 
   // Dev self-test: ST_SELFTEST=<png path> runs ST_SELFTEST_EXTRA in the page, saves a screenshot, then quits.
-  if (process.env.ST_SELFTEST) {
+  if (devEnv('ST_SELFTEST')) {
     // Demo recording (tools/record-demo): ST_RECORD=<folder> saves frames of the window while the page runs a scripted session.
-    if (process.env.ST_RECORD) {
-      const dir = process.env.ST_RECORD;
+    if (devEnv('ST_RECORD')) {
+      const dir = devEnv('ST_RECORD');
       fs.mkdirSync(dir, { recursive: true });
       const frames = [];
       let recording = false, n = 0;
@@ -163,19 +185,19 @@ function createWindow() {
       ipcMain.on('rec:start', () => { recording = true; grab(); });
       ipcMain.on('rec:stop', () => { recording = false; setTimeout(() => { fs.writeFileSync(path.join(dir, 'frames.json'), JSON.stringify(frames)); app.quit(); }, 400); });
     }
-    const wait = +process.env.ST_SELFTEST_WAIT || 7000;
+    const wait = +devEnv('ST_SELFTEST_WAIT') || 7000;
     win.webContents.on('did-finish-load', () => {
       setTimeout(() => win.webContents.executeJavaScript(
         'document.querySelectorAll(".tab").length + " tab(s), terminals: " + document.querySelectorAll(".term .xterm").length',
       ).then((r) => console.error('[selftest]', r)), 3000);
-      if (process.env.ST_SELFTEST_EXTRA) {
-        setTimeout(() => win.webContents.executeJavaScript(process.env.ST_SELFTEST_EXTRA)
+      if (devEnv('ST_SELFTEST_EXTRA')) {
+        setTimeout(() => win.webContents.executeJavaScript(devEnv('ST_SELFTEST_EXTRA'))
           .then((r) => { if (r !== undefined) console.error('[selftest extra]', JSON.stringify(r)); })
           .catch((e) => console.error('[selftest extra] ERROR', e.message)), 3500);
       }
       setTimeout(async () => {
         const img = await win.webContents.capturePage();
-        fs.writeFileSync(process.env.ST_SELFTEST, img.toPNG());
+        fs.writeFileSync(devEnv('ST_SELFTEST'), img.toPNG());
         console.error('[selftest] screenshot saved');
         app.quit();
       }, wait);
@@ -236,7 +258,8 @@ ipcMain.handle('app:info', (event) => {
   for (const k of Object.keys(ASSET_KINDS)) fs.mkdirSync(assetDir(k), { recursive: true });
   return {
     isAdmin,
-    popoutId: popoutFor(event.sender) || null,
+    popoutId: null,
+    extraWindow: extraKeyFor(event.sender) !== undefined,
     version: app.getVersion(),
     shells: shells.map(({ id, label, kind }) => ({ id, label, kind, adminOk: ADMIN_KINDS.has(kind) })),
     resumeTools: resumeTools.detect().map(({ id, label }) => ({ id, label })),
@@ -263,7 +286,7 @@ ipcMain.handle('asset:delete', (_e, { kind, file }) => {
   if (!ASSET_KINDS[kind] || !SAFE_ASSET_NAME.test(String(file))) return false;
   try { fs.unlinkSync(path.join(assetDir(kind), file)); return true; } catch { return false; }
 });
-if (process.env.ST_SELFTEST) ipcMain.handle('test:readFile', (_e, p) => fs.readFileSync(p));   // test-only
+if (devEnv('ST_SELFTEST')) ipcMain.handle('test:readFile', (_e, p) => fs.readFileSync(p));   // test-only
 
 ipcMain.handle('pty:create', async (event, { shellId, cols, rows, cwd, admin, resumeTool, autoSessionKey }) => {
   let resumeSession;
@@ -272,49 +295,131 @@ ipcMain.handle('pty:create', async (event, { shellId, cols, rows, cwd, admin, re
     if (!session) throw new Error('That running session is no longer available.');
     resumeTool = session.toolId; resumeSession = session.sessionId; cwd = session.cwd;
   }
-  return terminals.request('create', { shellId, cols, rows, cwd, admin, resumeTool, resumeSession, autoSessionKey });
+  const id = await terminals.request('create', { shellId, cols, rows, cwd, admin, resumeTool, resumeSession, autoSessionKey });
+  extraWins.get(extraKeyFor(event.sender))?.tabs.add(id);
+  return id;
 });
 ipcMain.handle('pty:list', async (event) => {
-  const id = popoutFor(event.sender);
-  return (await terminals.request('list')).filter(tab => id ? tab.id === id : !popouts.has(tab.id));
+  const key = extraKeyFor(event.sender);
+  return (await terminals.request('list')).filter(tab => ownerOf(tab.id) === key);
 });
 ipcMain.handle('pty:dismissed', () => terminals.request('dismissed'));
 ipcMain.handle('pty:attach', (event, id) => connectionFor(event.sender).request('attach', { id }));
-ipcMain.on('pty:metadata', (event, tabs) => terminals.send('metadata', { tabs, preserveOrder: !!popoutFor(event.sender) }));
-ipcMain.handle('pty:popout', async (_event, id) => {
-  if (popouts.has(id)) { popouts.get(id).window.show(); popouts.get(id).window.focus(); return true; }
-  if (!(await terminals.request('list')).some(tab => tab.id === id)) throw Error('That terminal has already closed.');
+ipcMain.on('pty:metadata', (event, tabs) => terminals.send('metadata', { tabs, preserveOrder: extraKeyFor(event.sender) !== undefined }));
+// Take a tab away from whichever window has it (that window drops it from its tab list) and give it to `toKey`.
+function releaseTab(id, toKey) {
+  const from = ownerOf(id);
+  if (from === toKey) return false;
+  (from === undefined ? terminals : extraWins.get(from).client).send('detach', { id });
+  if (from !== undefined) extraWins.get(from).tabs.delete(id);
+  if (toKey !== undefined) extraWins.get(toKey).tabs.add(id);
+  contentsOf(from)?.send('tab:released', id);
+  return true;
+}
+async function openExtraWindow(tabIds, at) {
   const client = new TerminalClient(app.getPath('userData'), process.execPath, app.getAppPath());
   await client.connect();
-  const window = new BrowserWindow({ width: 900, height: 620, minWidth: 480, minHeight: 320,
-    title: 'Belor terminal', icon: ICON, backgroundColor: THEMES.dark.color,
-    titleBarStyle: 'hidden', titleBarOverlay: { ...THEMES.dark, height: 40 },
+  const bounds = win && !win.isDestroyed() ? win.getNormalBounds() : { width: 1100, height: 700 };
+  const opts = { width: bounds.width, height: bounds.height, minWidth: 560, minHeight: 360 };
+  if (at) { opts.x = Math.round(at.x - 120); opts.y = Math.round(at.y - 20); }
+  const window = new BrowserWindow({ ...opts, title: 'Belor', icon: ICON, backgroundColor: THEMES.dark.color,
+    titleBarStyle: 'hidden', titleBarOverlay: { ...THEMES.dark, height: 40 }, show: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
-  popouts.set(id, { window, client });
+  const key = nextWinKey++;
+  extraWins.set(key, { window, client, tabs: new Set() });
+  announceWindowCount();
+  for (const id of tabIds) releaseTab(id, key);
   client.on('message', msg => forwardTerminalMessage(window, msg));
   window.setMenuBarVisibility(false);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
+  window.once('ready-to-show', () => window.show());
+  window.webContents.on('did-finish-load', announceWindowCount);
   window.on('closed', async () => {
-    popouts.delete(id); client.disconnect();
-    if (quitting || !win || win.isDestroyed()) return;
+    const entry = extraWins.get(key);
+    extraWins.delete(key); client.disconnect();
+    announceWindowCount();
+    // Closing a window never kills its terminals: they go back to the main window.
+    if (quitting || !win || win.isDestroyed() || !entry?.tabs.size) return;
     try {
-      const record = (await terminals.request('list')).find(tab => tab.id === id);
-      if (record) {
-        win.webContents.send('pty:returned', record);
-        background.show(false);
-      }
-    } catch (error) { console.error('[return terminal]', error.message); }
+      const records = (await terminals.request('list')).filter(tab => entry.tabs.has(tab.id));
+      for (const record of records) win.webContents.send('pty:returned', record);
+      if (records.length) background.show(false);
+    } catch (error) { console.error('[return terminals]', error.message); }
   });
   try { await window.loadFile(path.join(__dirname, 'renderer', 'index.html')); }
   catch (error) { window.close(); throw error; }
-  terminals.send('detach', { id });
+  return key;
+}
+// Move a tab into a brand-new window (the pop-out button, "Move to new window", or a tab dragged out of the window).
+ipcMain.handle('pty:popout', async (_event, id, at) => {
+  if (!(await terminals.request('list')).some(tab => tab.id === id)) throw Error('That terminal has already closed.');
+  await openExtraWindow([id], at && Number.isFinite(at.x) && Number.isFinite(at.y) ? at : undefined);
   return true;
 });
-ipcMain.on('pty:return', (event) => {
-  const id = popoutFor(event.sender);
-  if (id) popouts.get(id).window.close();
+ipcMain.handle('win:new', async () => { await openExtraWindow([]); return true; });
+// A tab drag ended without any Belor tab strip accepting it. Like Chrome: dropped over another Belor window -> it joins
+// that window; dropped outside every Belor window -> it opens in a new window there; dropped on its own window -> nothing.
+const inside = (b, p) => p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
+ipcMain.handle('tab:dragEnd', async (event, id) => {
+  if (!Number.isInteger(id)) return 'none';
+  const record = (await terminals.request('list')).find(tab => tab.id === id);
+  if (!record) return 'none';
+  const point = screen.getCursorScreenPoint();
+  const from = ownerOf(id);
+  const candidates = [[undefined, win], ...[...extraWins.entries()].map(([key, w]) => [key, w.window])]
+    .filter(([, w]) => w && !w.isDestroyed() && w.isVisible() && !w.isMinimized() && inside(w.getBounds(), point));
+  if (candidates.some(([key]) => key === from)) return 'same';          // let go over its own window
+  if (candidates.length) {
+    const [key, target] = candidates.find(([, w]) => w.isFocused()) || candidates[0];
+    if (!releaseTab(id, key)) return 'none';
+    target.webContents.send('pty:returned', record);
+    target.focus();
+    return 'joined';
+  }
+  if (from !== undefined && extraWins.get(from)?.tabs.size === 1) {     // the only tab of an extra window: just move the window
+    const w = extraWins.get(from).window;
+    const b = w.getBounds();
+    w.setBounds({ ...b, x: point.x - 120, y: point.y - 20 });
+    return 'moved';
+  }
+  await openExtraWindow([id], point);
+  return 'new';
+});
+// "Bring all tabs here": every tab from every other Belor window moves into this one; the emptied extra windows close.
+ipcMain.handle('win:gather', async (event) => {
+  const key = extraKeyFor(event.sender);
+  const records = await terminals.request('list');
+  const moved = [];
+  for (const record of records) {
+    if (ownerOf(record.id) === key) continue;
+    if (key === undefined && ownerOf(record.id) === undefined) continue;
+    if (releaseTab(record.id, key)) moved.push(record);
+  }
+  for (const record of moved) event.sender.send('pty:returned', record);
+  return moved.length;
+});
+// Every window learns how many Belor windows are open, so "Bring all tabs here" only shows when it can do something.
+function announceWindowCount() {
+  const count = 1 + extraWins.size;
+  for (const contents of [win?.webContents, ...[...extraWins.values()].map(w => w.window.webContents)]) {
+    try { if (contents && !contents.isDestroyed?.()) contents.send('win:count', count); } catch { /* closing */ }
+  }
+}
+// A tab dropped onto this window from another Belor window.
+ipcMain.handle('tab:adopt', async (event, id) => {
+  const key = extraKeyFor(event.sender);
+  const record = (await terminals.request('list')).find(tab => tab.id === id);
+  if (!record) throw Error('That terminal has already closed.');
+  if (!releaseTab(id, key)) return null;
+  return record;
+});
+ipcMain.on('pty:return', async (event, id) => {   // "Move to main window"
+  if (extraKeyFor(event.sender) === undefined || !Number.isInteger(id)) return;
+  const record = (await terminals.request('list')).find(tab => tab.id === id);
+  if (!record || !releaseTab(id, undefined)) return;
+  win?.webContents.send('pty:returned', record);
 });
 
 // Links in the terminal open in the default browser. Only web and mail links are allowed.
@@ -339,6 +444,8 @@ ipcMain.on('win:fullscreen', () => { if (win && !win.isDestroyed()) win.setFullS
 const shownNotes = new Map();                                       // tab id -> its last notification, replaced by the next one
 const windowAway = () => !win || win.isDestroyed() || win.isMinimized() || !win.isVisible() || !win.isFocused();
 function bringToFront(tabId) {
+  const extra = Number.isInteger(tabId) ? extraWins.get(ownerOf(tabId)) : undefined;
+  if (extra) { const w = extra.window; if (w.isMinimized()) w.restore(); w.show(); w.focus(); w.webContents.send('notify:click', tabId); return; }
   if (!win || win.isDestroyed()) return;
   if (background) background.show();
   else { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
@@ -356,7 +463,7 @@ ipcMain.handle('notify:show', (_e, o) => {
   if (tabId !== null) { try { shownNotes.get(tabId)?.close(); } catch { /* already gone */ } }
   const n = new Notification({ title, body, silent: true, icon: fs.existsSync(ICON) ? ICON : undefined });   // silent: the app plays its own sounds
   n.on('click', () => bringToFront(tabId));
-  if (process.env.ST_SELFTEST) {
+  if (devEnv('ST_SELFTEST')) {
     n.on('show', () => console.error('[notify] shown:', title, '|', body));
     n.on('failed', (_ev, err) => console.error('[notify] failed:', err));
   }
@@ -364,7 +471,7 @@ ipcMain.handle('notify:show', (_e, o) => {
   n.show();
   return { shown: true };
 });
-if (process.env.ST_SELFTEST) ipcMain.handle('test:minimize', () => { win.minimize(); return true; });
+if (devEnv('ST_SELFTEST')) ipcMain.handle('test:minimize', () => { win.minimize(); return true; });
 
 ipcMain.handle('agent:status', () => agentSetup.status(NOTIFY_SCRIPT));
 ipcMain.handle('agent:setup', (_e, { tool, enable }) => {
@@ -385,7 +492,7 @@ ipcMain.on('win:theme', (_e, t) => {
 });
 
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', () => { terminals?.disconnect(); for (const p of popouts.values()) p.client.disconnect(); });
+app.on('will-quit', () => { terminals?.disconnect(); for (const w of extraWins.values()) w.client.disconnect(); });
 
 // The elevated helper can't always delete its own profile folder while it exits (Chromium still has
 // files open), so remove folders left by helpers that are no longer running.

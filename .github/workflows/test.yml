@@ -35,6 +35,8 @@ jobs:
         run: node test/background.js
       - name: Saved terminal and conversation recovery checks
         run: node test/terminal-persistence.js
+      - name: Admin helper, transcript and event token hardening checks
+        run: node test/host-hardening.js
       - name: Upgrade startup defaults
         run: node test/startup-restore.js
       - name: Popout session ownership checks

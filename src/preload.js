@@ -10,8 +10,14 @@ contextBridge.exposeInMainWorld('term', {
   sessions: () => ipcRenderer.invoke('pty:list'),
   dismissed: () => ipcRenderer.invoke('pty:dismissed'),
   attach: (id) => ipcRenderer.invoke('pty:attach', id),
-  popout: (id) => ipcRenderer.invoke('pty:popout', id),
-  returnToMain: () => ipcRenderer.send('pty:return'),
+  popout: (id, at) => ipcRenderer.invoke('pty:popout', id, at),   // move a tab into a new window (at = screen point, optional)
+  newWindow: () => ipcRenderer.invoke('win:new'),
+  tabDragEnd: (id) => ipcRenderer.invoke('tab:dragEnd', id),     // a tab drag nobody accepted: new window, or join the window under the cursor
+  gatherTabs: () => ipcRenderer.invoke('win:gather'),            // bring every tab from every Belor window into this one
+  onWindowCount: (cb) => ipcRenderer.on('win:count', (_e, n) => cb(n)),
+  adopt: (id) => ipcRenderer.invoke('tab:adopt', id),             // a tab dropped here from another Belor window
+  onReleased: (cb) => ipcRenderer.on('tab:released', (_e, id) => cb(id)),
+  returnToMain: (id) => ipcRenderer.send('pty:return', id),
   onReturned: (cb) => ipcRenderer.on('pty:returned', (_e, tab) => cb(tab)),
   remember: (tabs) => ipcRenderer.send('pty:metadata', tabs),
   onError: (cb) => ipcRenderer.on('pty:error', (_e, message) => cb(message)),

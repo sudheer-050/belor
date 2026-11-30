@@ -21,6 +21,7 @@ if (!pipe || !pipe.startsWith('\\\\.\\pipe\\belor-') || !token) app.exit(2);
 const shells = detectShells().filter((s) => ADMIN_KINDS.has(s.kind));
 const ptys = new Map();
 let socket = null;
+let used = false;                 // one helper runs exactly one administrator shell, then exits with it
 
 function isElevated() {
   return new Promise((resolve) => execFile('fltmc', [], { windowsHide: true }, (err) => resolve(!err)));
@@ -37,8 +38,10 @@ function handle(msg) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.t) {
     case 'spawn': {
+      if (used) { send(socket, { t: 'error', id: msg.id, message: 'Each administrator tab needs its own approval.' }); return; }
+      used = true;
       const sh = shells.find((s) => s.id === msg.shellId);   // resolved here: the app can't pick an arbitrary program
-      if (!sh) { send(socket, { t: 'error', id: msg.id, message: 'That shell has no administrator mode.' }); return; }
+      if (!sh) { send(socket, { t: 'error', id: msg.id, message: 'That shell has no administrator mode.' }); setTimeout(() => shutdown(0), 200); return; }
       try {
         const cwd = typeof msg.cwd === 'string' && fs.existsSync(msg.cwd) ? msg.cwd : os.homedir();
         // Only the BELOR_* variables (how a tab reports back) are accepted from the app.
@@ -47,20 +50,23 @@ function handle(msg) {
           name: 'xterm-256color',
           cols: Math.max(2, msg.cols | 0), rows: Math.max(1, msg.rows | 0),
           cwd, useConpty: true,
-          env: { ...process.env, ...(sh.env || {}), TERM_PROGRAM: 'belor', ...extra },
+          // NoDefaultCurrentDirectoryInExePath: cmd won't run a program just because it sits in the current folder
+          // (PowerShell never does), so an admin tab opened in an untrusted folder can't run a planted .exe by name.
+          env: { ...process.env, ...(sh.env || {}), TERM_PROGRAM: 'belor', NoDefaultCurrentDirectoryInExePath: '1', ...extra },
         });
         ptys.set(msg.id, p);
         p.onData((data) => send(socket, { t: 'data', id: msg.id, data }));
-        p.onExit(({ exitCode }) => { ptys.delete(msg.id); send(socket, { t: 'exit', id: msg.id, code: exitCode }); });
+        p.onExit(({ exitCode }) => { ptys.delete(msg.id); send(socket, { t: 'exit', id: msg.id, code: exitCode }); setTimeout(() => shutdown(0), 200); });
         send(socket, { t: 'spawned', id: msg.id });
       } catch (e) {
         send(socket, { t: 'error', id: msg.id, message: String(e && e.message || e) });
+        setTimeout(() => shutdown(0), 200);
       }
       break;
     }
     case 'write': ptys.get(msg.id)?.write(String(msg.data)); break;
     case 'resize': try { ptys.get(msg.id)?.resize(Math.max(2, msg.cols | 0), Math.max(1, msg.rows | 0)); } catch { /* closed */ } break;
-    case 'kill': try { ptys.get(msg.id)?.kill(); } catch { /* closed */ } ptys.delete(msg.id); break;
+    case 'kill': shutdown(0); break;
     default: break;
   }
 }

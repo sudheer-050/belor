@@ -4,6 +4,7 @@
   const ICONS = {
     logo: `<svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5b9dff"/><stop offset="1" stop-color="#7c4dff"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#lg)"/><path d="M9 11l5 5-5 5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.5 22h6" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>`,
     plus: p('<path d="M8 3v10M3 8h10"/>'),
+    gather: p('<rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/><path d="M1.5 1.5l2.5 2.5M14.5 1.5L12 4M1.5 14.5L4 12M14.5 14.5L12 12"/>'),
     chevron: p('<path d="M4 6l4 4 4-4"/>'),
     up: p('<path d="M4 10l4-4 4 4"/>'),
     close: p('<path d="M4 4l8 8M12 4l-8 8"/>'),

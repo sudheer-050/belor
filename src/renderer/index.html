@@ -51,6 +51,7 @@
         <button id="choose-tabs" class="btn small" aria-haspopup="dialog" aria-expanded="false" hidden>Choose tabs</button>
         <div id="grid-tabs" class="popup grid-tabs" role="dialog" aria-label="Choose terminals to display" hidden></div>
       </div>
+      <button id="gather-tabs" class="icon-btn nodrag" title="Bring all tabs here (from every Belor window)" aria-label="Bring all tabs here" hidden></button>
       <button id="popout-tab" class="icon-btn nodrag" title="Open terminal in a separate window" aria-label="Open terminal in a separate window"><span data-icon="popout"></span></button>
     </div>
     <div id="terms"></div>
@@ -279,6 +280,8 @@
       <div class="row" id="row-startpath"><label for="set-startpath">Folder</label><input id="set-startpath" type="text" placeholder="C:\Users\you\Projects" spellcheck="false"></div>
 
       <h3>Window</h3>
+      <div class="row"><label for="set-tabpos">Tabs<small>Drag tabs to reorder them in either layout</small></label>
+        <select id="set-tabpos"><option value="side">In a sidebar on the left</option><option value="top">Across the top</option></select></div>
       <div class="row"><label for="set-ontop">Keep on top of other windows</label>
         <label class="switch"><input id="set-ontop" type="checkbox"><span></span></label></div>
       <div class="row"><label for="set-winop">Window opacity</label>
@@ -299,6 +302,7 @@
         <dt>Full screen</dt><dd><kbd>F11</kbd></dd>
         <dt>Expand pane / back to tiles</dt><dd><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Enter</kbd></dd>
         <dt>Next / previous tab</dt><dd><kbd>Ctrl</kbd><kbd>Tab</kbd></dd>
+        <dt>New window</dt><dd><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>N</kbd></dd>
         <dt>Collapse sidebar</dt><dd><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>B</kbd></dd>
         <dt>Copy / paste</dt><dd><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>C</kbd> <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>V</kbd></dd>
         <dt>Settings</dt><dd><kbd>Ctrl</kbd><kbd>,</kbd></dd>

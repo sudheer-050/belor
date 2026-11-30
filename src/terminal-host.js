@@ -11,6 +11,7 @@ const { detectShells, ADMIN_KINDS, SHELL_DIR } = require('./shells');
 const resumeTools = require('./resume-tools');
 const conversations = require('./window-conversation');
 const { send, lineReader } = require('./jsonlines');
+const devEnv = require('./dev-env').devEnvFrom(process.env);
 const profile = process.argv[process.argv.indexOf('--terminal-profile') + 1];
 if (!profile || !path.isAbsolute(profile)) { app.exit(2); return; }
 app.setPath('userData', path.join(profile, 'terminal-host-profile'));
@@ -33,6 +34,30 @@ function saveRecords() {
   fs.renameSync(temp, manifest);
   fs.copyFileSync(manifest, manifest + '.bak');
 }
+// Transcripts are capped: past 8 MB a tab's file is cut back to its last 4 MB, so scrollback can't
+// grow without limit. Administrator tabs keep at most 2 MB in memory instead of a file.
+const TRANSCRIPT_MAX = 8 * 1024 * 1024, TRANSCRIPT_KEEP = 4 * 1024 * 1024, ADMIN_KEEP = 2 * 1024 * 1024;
+const transcriptSizes = new Map(), adminOutput = new Map();
+function appendTranscript(id, value) {
+  const file = transcript(id);
+  fs.appendFileSync(file, value);
+  let size = transcriptSizes.has(id) ? transcriptSizes.get(id) + Buffer.byteLength(value) : fs.statSync(file).size;
+  if (size > TRANSCRIPT_MAX) {
+    const tail = Buffer.alloc(TRANSCRIPT_KEEP);
+    const fd = fs.openSync(file, 'r');
+    try { fs.readSync(fd, tail, 0, TRANSCRIPT_KEEP, size - TRANSCRIPT_KEEP); } finally { fs.closeSync(fd); }
+    let start = 0;
+    while (start < 4 && (tail[start] & 0xc0) === 0x80) start++;     // don't begin halfway through a character
+    fs.writeFileSync(file + '.tmp', tail.subarray(start));
+    fs.renameSync(file + '.tmp', file);
+    size = TRANSCRIPT_KEEP - start;
+  }
+  transcriptSizes.set(id, size);
+}
+function rememberAdminOutput(id, value) {
+  const all = (adminOutput.get(id) || '') + value;
+  adminOutput.set(id, all.length > ADMIN_KEEP ? all.slice(-ADMIN_KEEP) : all);
+}
 function broadcast(msg) { for (const socket of clients) send(socket, msg); }
 function rememberConversation(record, output, persist = true) {
   if (record.resumeTool !== 'codex' && record.agent !== 'codex') return;
@@ -53,8 +78,10 @@ const sender = {
     const record = records.get(id);
     if (!record) return;
     if (type === 'pty:data') {
-      // Store the complete transcript, including output produced with the desktop closed.
-      fs.appendFileSync(transcript(id), value);
+      // Keep the transcript, including output produced with the desktop closed. Administrator tabs
+      // stay in memory only, so elevated output is never written to disk.
+      if (record.admin) rememberAdminOutput(id, value);
+      else appendTranscript(id, value);
       const output = ((titleBuffers.get(id) || '') + value).slice(-8192);
       titleBuffers.set(id, output);
       rememberConversation(record, output);
@@ -69,11 +96,14 @@ const sender = {
     }
   },
 };
-const BIN_DIR = process.env.ST_BIN_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Belor', 'bin');
+const BIN_DIR = devEnv('ST_BIN_DIR') || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Belor', 'bin');
 const NOTIFY_SCRIPT = path.join(BIN_DIR, 'st-notify.ps1');
 const eventPipe = `\\\\.\\pipe\\belor-events-${crypto.randomBytes(16).toString('hex')}`;
-const eventToken = Buffer.from(crypto.randomBytes(32).toString('hex'));
-const agentEnv = (id) => ({ BELOR_PIPE: eventPipe, BELOR_TAB: String(id), BELOR_TOKEN: eventToken.toString() });
+// Every tab gets its own token (an HMAC of its tab number), so a program running in one tab can
+// only ever report events for that tab, never mark another tab done, failed or waiting.
+const eventKey = crypto.randomBytes(32);
+const tabToken = (id) => crypto.createHmac('sha256', eventKey).update(`tab:${id}`).digest('hex');
+const agentEnv = (id) => ({ BELOR_PIPE: eventPipe, BELOR_TAB: String(id), BELOR_TOKEN: tabToken(id) });
 const AGENT_EVENTS = new Set(['running', 'done', 'attention', 'error']);
 let eventBudget = 20, eventBudgetReset = 0;
 
@@ -83,14 +113,15 @@ function installNotifyScript() {
   // Hooks written when the app was called "Sound Terminal" still point at the old folder. Keep that copy current so they keep
   // working until you press "Update" in Settings, which moves them to the new location.
   const legacy = path.join(path.dirname(path.dirname(BIN_DIR)), 'SoundTerminal', 'bin', 'st-notify.ps1');
-  try { if (!process.env.ST_BIN_DIR && fs.existsSync(path.dirname(legacy))) fs.copyFileSync(path.join(SHELL_DIR, 'st-notify.ps1'), legacy); } catch { /* best effort */ }
+  try { if (!devEnv('ST_BIN_DIR') && fs.existsSync(path.dirname(legacy))) fs.copyFileSync(path.join(SHELL_DIR, 'st-notify.ps1'), legacy); } catch { /* best effort */ }
 }
 
 function handleAgentEvent(msg) {
-  if (!msg || typeof msg !== 'object') return;
+  if (!msg || typeof msg !== 'object' || !Number.isInteger(msg.tab)) return;
   const sent = Buffer.from(String(msg.token || ''));
-  if (sent.length !== eventToken.length || !crypto.timingSafeEqual(sent, eventToken)) return;   // not from one of our tabs
-  if (!AGENT_EVENTS.has(msg.event) || !Number.isInteger(msg.tab) || !(ptys.has(msg.tab) || remote.has(msg.tab))) return;
+  const expected = Buffer.from(tabToken(msg.tab));
+  if (sent.length !== expected.length || !crypto.timingSafeEqual(sent, expected)) return;   // not from that tab
+  if (!AGENT_EVENTS.has(msg.event) || !(ptys.has(msg.tab) || remote.has(msg.tab))) return;
   const now = Date.now();
   if (now > eventBudgetReset) { eventBudget = 20; eventBudgetReset = now + 1000; }
   if (eventBudget-- <= 0) return;                                  // at most 20 events a second
@@ -117,8 +148,10 @@ function startEventServer() {
   server.listen(eventPipe);
 }
 
-let helper = null;                 // { socket, pending: Map<id, {resolve, reject}> }
-let helperStarting = null;
+// One elevated helper per administrator tab: admin tab id -> { socket, pending: Map<id, {resolve, reject}>, tabId }.
+// Each admin tab therefore needs its own UAC approval, and its helper exits with it. A helper is never
+// reused, so having the terminal-host token is not enough to get an elevated shell without a prompt.
+const helpers = new Map();
 
 function failPending(h, err) {
   for (const p of h.pending.values()) p.reject(err);
@@ -126,15 +159,18 @@ function failPending(h, err) {
 }
 
 function helperClosed(h) {
-  if (helper === h) helper = null;
   failPending(h, new Error('The administrator helper stopped.'));
-  for (const [id, sender] of remote) {
-    if (!sender.isDestroyed()) sender.send('pty:exit', id, -1);
+  for (const [id, owner] of [...helpers]) {
+    if (owner !== h) continue;
+    helpers.delete(id);
+    const s = remote.get(id);
+    remote.delete(id);
+    if (s && !s.isDestroyed()) s.send('pty:exit', id, -1);
   }
-  remote.clear();
 }
 
 function onHelperMessage(h, msg) {
+  if (msg.id !== h.tabId) return;                  // a helper only ever speaks for its own tab
   switch (msg.t) {
     case 'spawned': h.pending.get(msg.id)?.resolve(); h.pending.delete(msg.id); break;
     case 'error': h.pending.get(msg.id)?.reject(new Error(msg.message || 'Could not start the admin shell.')); h.pending.delete(msg.id); break;
@@ -146,8 +182,8 @@ function onHelperMessage(h, msg) {
 
 function launchElevated(pipeName, token) {
   const args = [...(app.isPackaged ? [] : [app.getAppPath()]), '--admin-helper', '--pipe', pipeName, '--token', token];
-  if (process.env.ST_FAKE_DECLINE) return Promise.resolve(1);   // test hook: behave as if UAC was declined
-  if (process.env.ST_FAKE_ELEVATE) {            // test hook: run the helper without the UAC prompt
+  if (devEnv('ST_FAKE_DECLINE')) return Promise.resolve(1);   // test hook: behave as if UAC was declined
+  if (devEnv('ST_FAKE_ELEVATE')) {            // test hook: run the helper without the UAC prompt
     return new Promise((resolve) => { spawn(process.execPath, args, { stdio: 'ignore', windowsHide: true }).unref(); resolve(0); });
   }
   const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
@@ -159,7 +195,7 @@ function launchElevated(pipeName, token) {
   });
 }
 
-function startHelper() {
+function startHelper(tabId) {
   return new Promise((resolve, reject) => {
     const pipeName = `\\\\.\\pipe\\belor-${crypto.randomBytes(16).toString('hex')}`;
     const token = Buffer.from(crypto.randomBytes(32).toString('hex'));
@@ -173,15 +209,15 @@ function startHelper() {
 
     const server = net.createServer((socket) => {
       let authed = false;
-      const h = { socket, pending: new Map() };
+      const h = { socket, pending: new Map(), tabId };
       lineReader(socket, (msg) => {
         if (!authed) {
           const sent = Buffer.from(String(msg.token || ''));
           const ok = msg.t === 'hello' && sent.length === token.length && crypto.timingSafeEqual(sent, token);
           if (!ok) { socket.destroy(); return; }           // wrong token: not our helper
-          if (!msg.elevated && !process.env.ST_FAKE_ELEVATE) { socket.destroy(); done(new Error('The helper did not get administrator rights.')); return; }
+          if (!msg.elevated && !devEnv('ST_FAKE_ELEVATE')) { socket.destroy(); done(new Error('The helper did not get administrator rights.')); return; }
           authed = true;
-          helper = h;
+          helpers.set(tabId, h);
           done(null, h);
           return;
         }
@@ -200,12 +236,6 @@ function startHelper() {
   });
 }
 
-function ensureHelper() {
-  if (helper && !helper.socket.destroyed) return Promise.resolve(helper);
-  if (!helperStarting) helperStarting = startHelper().finally(() => { helperStarting = null; });
-  return helperStarting;
-}
-
 
 async function create({ shellId, cols, rows, cwd, admin, resumeTool, resumeSession, autoSessionKey }, restored) {
   const resume = resumeTool ? resumeTools.detect().find(tool => tool.id === resumeTool) : null;
@@ -215,20 +245,19 @@ async function create({ shellId, cols, rows, cwd, admin, resumeTool, resumeSessi
   const id = restored ? restored.id : nextId++;
   const record = { ...restored, id, shellId: sh.id, cwd: cwd || app.getPath('home'), admin: !!admin || isAdmin, resumeTool: resumeTool || '', resumeSession: resumeSession || '', autoSessionKey: autoSessionKey || '', cols, rows, userTitle: restored?.userTitle || '', exited: false };
   records.set(id, record);
-  const log = transcript(id);
-  fs.closeSync(fs.openSync(log, 'a'));
+  if (!record.admin) fs.closeSync(fs.openSync(transcript(id), 'a'));
   saveRecords();
   const c = Math.max(2, cols | 0), r = Math.max(1, rows | 0);
   const startDir = typeof cwd === 'string' && cwd && fs.existsSync(cwd) ? cwd : app.getPath('home');
   try {
   if (admin && !isAdmin) {
     if (!ADMIN_KINDS.has(sh.kind)) throw new Error(`${sh.label} has no administrator mode.`);
-    const h = await ensureHelper();                       // one UAC prompt; later admin tabs reuse the helper
+    const h = await startHelper(id);                      // a fresh UAC prompt for every administrator tab
     await new Promise((resolve, reject) => {
       h.pending.set(id, { resolve, reject });
       remote.set(id, sender);
       send(h.socket, { t: 'spawn', id, shellId: sh.id, cols: c, rows: r, cwd: startDir, env: agentEnv(id) });
-    }).catch((e) => { remote.delete(id); throw e; });
+    }).catch((e) => { remote.delete(id); helpers.delete(id); h.socket.destroy(); throw e; });
     return id;
   }
 
@@ -259,9 +288,13 @@ function closeTab(id, remember = true) {
     fs.writeFileSync(path.join(directory, 'dismissed.json'), JSON.stringify([...dismissed]));
   }
   records.delete(id); saveRecords();
-  titleBuffers.delete(id); lastTitles.delete(id);
+  titleBuffers.delete(id); lastTitles.delete(id); transcriptSizes.delete(id); adminOutput.delete(id);
   if (ptys.has(id)) { try { ptys.get(id).kill(); } catch {} ptys.delete(id); }
-  if (remote.has(id)) { if (helper) send(helper.socket, { t: 'kill', id }); remote.delete(id); }
+  if (remote.has(id) || helpers.has(id)) {
+    const h = helpers.get(id);
+    helpers.delete(id); remote.delete(id);
+    if (h) { send(h.socket, { t: 'kill', id }); h.socket.end(); }   // the helper exits once its tab is gone
+  }
   for (const sessions of attachments.values()) sessions.delete(id);
   try { fs.unlinkSync(transcript(id)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
@@ -272,7 +305,13 @@ async function attach(socket, id) {
   const queue = [];
   sessions.set(id, queue);
   // Read a fixed prefix; output arriving during replay is queued exactly once.
-  const length = fs.statSync(transcript(id)).size;
+  let length = 0;
+  if (record.admin) {
+    const kept = adminOutput.get(id) || '';
+    for (let i = 0; i < kept.length; i += 32768) send(socket, { t: 'data', id, data: kept.slice(i, i + 32768), replay: true });
+  } else {
+    try { length = fs.statSync(transcript(id)).size; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   try {
     if (length) {
       const stream = fs.createReadStream(transcript(id), { encoding: 'utf8', end: length - 1, highWaterMark: 32768 });
@@ -309,14 +348,14 @@ async function handle(socket, msg) {
       case 'detach': attachments.get(socket)?.delete(msg.id); break;
       case 'write':
         if (ptys.has(msg.id)) ptys.get(msg.id).write(String(msg.data));
-        else if (remote.has(msg.id) && helper) send(helper.socket, { t: 'write', id: msg.id, data: String(msg.data) });
+        else if (remote.has(msg.id) && helpers.has(msg.id)) send(helpers.get(msg.id).socket, { t: 'write', id: msg.id, data: String(msg.data) });
         break;
       case 'resize': {
         const record = records.get(msg.id);
         if (record) {
           record.cols = Math.max(2, msg.cols | 0); record.rows = Math.max(1, msg.rows | 0);
           if (ptys.has(msg.id)) ptys.get(msg.id).resize(record.cols, record.rows);
-          else if (remote.has(msg.id) && helper) send(helper.socket, { t: 'resize', id: msg.id, cols: record.cols, rows: record.rows });
+          else if (remote.has(msg.id) && helpers.has(msg.id)) send(helpers.get(msg.id).socket, { t: 'resize', id: msg.id, cols: record.cols, rows: record.rows });
         }
         break;
       }
@@ -360,6 +399,7 @@ app.whenReady().then(async () => {
     if (!Number.isSafeInteger(record.id) || record.id < 1) continue;
     nextId = Math.max(nextId, record.id + 1);
     records.set(record.id, { ...record, exited: true });
+    if (record.admin) { fs.rmSync(transcript(record.id), { force: true }); continue; }   // older versions saved admin output: remove it
     fs.closeSync(fs.openSync(transcript(record.id), 'a'));
     if (!record.resumeSession && (record.resumeTool === 'codex' || record.agent === 'codex')) {
       const fd = fs.openSync(transcript(record.id), 'r');
